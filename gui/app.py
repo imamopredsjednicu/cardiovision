@@ -80,6 +80,10 @@ class CardioVisionApp(ctk.CTk):
             self.views[self.current_view].grid_forget()
         self.views[name].grid(row=0, column=1, sticky="nsew")
         self.current_view = name
+        # ekrani koji ovise o bazi osvježavaju se pri svakom prikazu
+        on_show = getattr(self.views[name], "on_show", None)
+        if on_show is not None:
+            on_show()
 
         for view_name, button in self.nav_buttons.items():
             button.configure(fg_color=ACTIVE_COLOR if view_name == name else "transparent")
