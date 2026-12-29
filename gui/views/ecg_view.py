@@ -1,6 +1,7 @@
 """Vizualizacija EKG signala s detekcijom R-vrhova i izračunom BPM-a."""
 
 import sqlite3
+import tempfile
 from pathlib import Path
 from tkinter import filedialog, messagebox
 
@@ -9,8 +10,10 @@ import numpy as np
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
 
+from backend.arrhythmia_classifier import detect_arrhythmias, label_peaks_from_annotations
 from backend.ecg_analyzer import calculate_bpm, detect_r_peaks
-from backend.ecg_loader import WFDB_EXTENSIONS, get_ecg_summary
+from backend.ecg_loader import WFDB_EXTENSIONS, get_ecg_summary, load_ecg_annotations
+from backend.pdf_generator import generate_pdf_report
 from backend.signal_processor import process_record_signals
 from database import db_manager
 
@@ -34,6 +37,7 @@ PLOT_COLORS = {
         "grid": "#c8c8c8",
         "signal": "#2b2b2b",
         "peaks": "#1f4fd1",
+        "arrhythmia": "#d62728",
     },
     "Dark": {
         "figure": "#2b2b2b",
@@ -42,6 +46,7 @@ PLOT_COLORS = {
         "grid": "#3c3c3c",
         "signal": "#d0d0d0",
         "peaks": "#4a9eff",
+        "arrhythmia": "#ff5c5c",
     },
 }
 
@@ -57,6 +62,11 @@ class ECGView(ctk.CTkFrame):
         self.raw = None
         self.filtered = None
         self.r_peaks = np.array([], dtype=int)
+        self.arrhythmic = np.array([], dtype=bool)
+        self.bpm = None
+        self.arrhythmia_ratio = None
+        self.accuracy = None
+        self.patient = None
         self.start_s = 0.0
         self.db_records = {}
 
@@ -110,7 +120,7 @@ class ECGView(ctk.CTkFrame):
         self.window_menu.pack(side="left", padx=(8, 0))
 
     def _build_stats(self):
-        """Kartice s BPM-om, brojem R-vrhova i podatcima o zapisu."""
+        """Kartice s BPM-om, brojem R-vrhova, podatcima o zapisu i rezultatima klasifikacije."""
         stats = ctk.CTkFrame(self, fg_color="transparent")
         stats.grid(row=2, column=0, padx=20, pady=(0, 10), sticky="ew")
         stats.grid_columnconfigure((0, 1, 2), weight=1, uniform="stats")
@@ -118,11 +128,22 @@ class ECGView(ctk.CTkFrame):
         self.bpm_label = self._add_card(stats, 0, "Prosječni BPM")
         self.peaks_label = self._add_card(stats, 1, "Detektirani R-vrhovi")
         self.record_label = self._add_card(stats, 2, "Zapis")
+        self.ratio_label = self._add_card(stats, 0, "Udio aritmičnih otkucaja", row=1)
+        self.beats_label = self._add_card(stats, 1, "Normalni / aritmični otkucaji", row=1)
+        self.accuracy_label = self._add_card(stats, 2, "Točnost analize", row=1)
+        self.accuracy_note = ctk.CTkLabel(
+            self.accuracy_label.master, text="", text_color=("gray30", "gray70"), anchor="w",
+            font=ctk.CTkFont(size=11),
+        )
+        self.accuracy_note.pack(padx=15, pady=(0, 8), anchor="w", fill="x")
 
-    def _add_card(self, parent, column, caption):
+    def _add_card(self, parent, column, caption, row=0):
         """Dodaje karticu s natpisom i vraća oznaku za vrijednost."""
         card = ctk.CTkFrame(parent)
-        card.grid(row=0, column=column, padx=(0 if column == 0 else 5, 0 if column == 2 else 5), sticky="ew")
+        card.grid(
+            row=row, column=column, padx=(0 if column == 0 else 5, 0 if column == 2 else 5),
+            pady=(0 if row == 0 else 10, 0), sticky="nsew",
+        )
         ctk.CTkLabel(card, text=caption, text_color=("gray30", "gray70")).pack(padx=15, pady=(10, 0), anchor="w")
         value = ctk.CTkLabel(card, text="—", font=ctk.CTkFont(size=22, weight="bold"), anchor="w")
         value.pack(padx=15, pady=(0, 10), anchor="w", fill="x")
@@ -142,7 +163,7 @@ class ECGView(ctk.CTkFrame):
         self.canvas.get_tk_widget().grid(row=0, column=0, padx=8, pady=8, sticky="nsew")
 
     def _build_footer(self):
-        """Klizač za pomicanje prozora i statusna poruka."""
+        """Klizač za pomicanje prozora, statusna poruka i izvoz PDF nalaza."""
         footer = ctk.CTkFrame(self, fg_color="transparent")
         footer.grid(row=4, column=0, padx=20, pady=(0, 15), sticky="ew")
         footer.grid_columnconfigure(1, weight=1)
@@ -155,6 +176,11 @@ class ECGView(ctk.CTkFrame):
 
         self.status_label = ctk.CTkLabel(footer, text="Učitajte EKG zapis.", anchor="w", wraplength=900)
         self.status_label.grid(row=1, column=0, columnspan=2, pady=(5, 0), sticky="ew")
+
+        self.export_button = ctk.CTkButton(
+            footer, text="Izvezi PDF nalaz", width=150, state="disabled", command=self.export_pdf
+        )
+        self.export_button.grid(row=0, column=2, rowspan=2, padx=(15, 0), sticky="e")
 
     # zapisi iz baze
 
@@ -170,7 +196,7 @@ class ECGView(ctk.CTkFrame):
                 name = f"{patient['first_name']} {patient['last_name']}"
                 for record in db_manager.get_patient_records(patient["id"]):
                     label = f"{name} – {Path(record['file_path']).name} (#{record['id']})"
-                    records[label] = Path(record["file_path"])
+                    records[label] = (Path(record["file_path"]), dict(patient))
         except sqlite3.Error as e:
             self._set_status(f"Zapise iz baze nije moguće učitati: {e}", error=True)
 
@@ -184,9 +210,10 @@ class ECGView(ctk.CTkFrame):
             self.record_menu.set(NO_RECORDS)
 
     def _on_record_selected(self, label):
-        path = self.db_records.get(label)
-        if path is not None:
-            self.load_record(path)
+        entry = self.db_records.get(label)
+        if entry is not None:
+            path, patient = entry
+            self.load_record(path, patient)
 
     # učitavanje i analiza
 
@@ -202,8 +229,10 @@ class ECGView(ctk.CTkFrame):
             self.record_menu.set(PICK_RECORD)
         self.load_record(Path(file_path))
 
-    def load_record(self, file_path):
-        """Učitava zapis, filtrira ga, detektira R-vrhove i iscrtava signal."""
+    def load_record(self, file_path, patient=None):
+        """Učitava zapis, filtrira ga, detektira R-vrhove i aritmije te iscrtava signal.
+        patient je redak iz baze (rječnik) ili None za datoteku bez pacijenta.
+        """
         if file_path is None or not str(file_path).strip():
             self._set_status("Putanja do EKG zapisa nije zadana.", error=True)
             return
@@ -219,8 +248,9 @@ class ECGView(ctk.CTkFrame):
             raw, filtered = signals["raw"], signals["filtered"]
             if raw.size < 2 or filtered.size != raw.size:
                 raise ValueError("Zapis ne sadrži dovoljno uzoraka za prikaz.")
-            r_peaks = detect_r_peaks(filtered, fs)
+            r_peaks = np.asarray(detect_r_peaks(filtered, fs), dtype=int)
             bpm = calculate_bpm(r_peaks, fs)
+            arrhythmic_samples, ratio = detect_arrhythmias(filtered, r_peaks, fs)
         except (OSError, ValueError) as e:
             self._set_status(f"Zapis nije moguće učitati: {e}", error=True)
             messagebox.showerror("Greška pri učitavanju", str(e))
@@ -231,13 +261,21 @@ class ECGView(ctk.CTkFrame):
         self.raw = raw
         self.filtered = filtered
         self.t = np.arange(len(raw)) / fs
-        self.r_peaks = np.asarray(r_peaks, dtype=int)
+        self.r_peaks = r_peaks
+        self.arrhythmic = np.isin(r_peaks, arrhythmic_samples)
+        self.bpm = bpm
+        # s manje od dva vrha klasifikator vraća 0.0, što nije stvarni rezultat
+        self.arrhythmia_ratio = ratio if r_peaks.size >= 2 else None
+        self.accuracy, accuracy_note = self._estimate_accuracy(path)
+        self.patient = patient
         self.start_s = 0.0
 
         duration = len(raw) / fs
         self.bpm_label.configure(text="—" if bpm is None else f"{bpm:.1f} BPM")
         self.peaks_label.configure(text=str(self.r_peaks.size))
         self.record_label.configure(text=f"{self.record_name}  ·  {fs:g} Hz  ·  {duration:.1f} s")
+        self._update_classification_cards(accuracy_note)
+        self.export_button.configure(state="normal")
 
         if duration < MIN_ANALYSIS_SECONDS:
             self._set_status(f"Signal traje samo {duration:.2f} s – prekratak je za pouzdanu analizu.", error=True)
@@ -250,6 +288,82 @@ class ECGView(ctk.CTkFrame):
 
         self._update_slider()
         self._redraw()
+
+    def _estimate_accuracy(self, path):
+        """Uspoređuje klasifikaciju s referentnim anotacijama (.atr) zapisa.
+        Vraća (točnost 0 - 1 ili None, objašnjenje za prikaz).
+        """
+        if self.r_peaks.size < 2:
+            return None, "premalo otkucaja za klasifikaciju"
+        annotations = load_ecg_annotations(path)
+        if annotations is None:
+            return None, "nema referentnih anotacija (.atr) – procjena nije moguća"
+        try:
+            labels = label_peaks_from_annotations(self.r_peaks, annotations, self.fs)
+        except ValueError as e:
+            return None, f"neispravne anotacije: {e}"
+        known = labels >= 0
+        if not known.any():
+            return None, "anotacije se ne poklapaju s detektiranim vrhovima"
+        accuracy = float(np.mean(self.arrhythmic[known] == labels[known].astype(bool)))
+        return accuracy, f"prema anotacijama, {int(known.sum())} od {self.r_peaks.size} otkucaja"
+
+    def _update_classification_cards(self, accuracy_note):
+        n_arrhythmic = int(self.arrhythmic.sum())
+        n_normal = self.r_peaks.size - n_arrhythmic
+        self.ratio_label.configure(
+            text="—" if self.arrhythmia_ratio is None else f"{self.arrhythmia_ratio * 100:.2f} %",
+            text_color=("#B3261E", "#F2766B") if n_arrhythmic else ("gray10", "gray90"),
+        )
+        self.beats_label.configure(text=f"{n_normal} N  /  {n_arrhythmic} A")
+        self.accuracy_label.configure(text="—" if self.accuracy is None else f"{self.accuracy * 100:.1f} %")
+        self.accuracy_note.configure(text=accuracy_note)
+
+    # izvoz
+
+    def export_pdf(self):
+        """Sprema trenutni grafikon u privremenu sliku i izvozi PDF nalaz."""
+        if self.t is None:
+            messagebox.showwarning("Nema analize", "Najprije učitajte i analizirajte EKG zapis.")
+            return
+        if self.patient is None and not messagebox.askyesno(
+            "Nema pacijenta",
+            "Zapis nije povezan s pacijentom, pa će podatci o pacijentu u nalazu biti prazni.\n"
+            "Želite li ipak izvesti nalaz?",
+        ):
+            return
+
+        file_path = filedialog.asksaveasfilename(
+            title="Spremi PDF nalaz",
+            defaultextension=".pdf",
+            filetypes=[("PDF dokument", "*.pdf")],
+            initialfile=f"nalaz_{self.record_name}.pdf",
+        )
+        if not file_path:
+            return
+
+        analysis = {
+            "bpm": self.bpm,
+            "total_beats": int(self.r_peaks.size),
+            "arrhythmia_ratio": self.arrhythmia_ratio,
+        }
+        try:
+            with tempfile.TemporaryDirectory(prefix="cardiovision_") as tmp_dir:
+                graph_path = Path(tmp_dir) / "ekg_graf.png"
+                # nalaz se ispisuje, pa se grafikon uvijek sprema u svijetloj temi
+                self._redraw(mode="Light")
+                try:
+                    self.fig.savefig(graph_path, dpi=150, facecolor=self.fig.get_facecolor())
+                finally:
+                    self._redraw()
+                output = generate_pdf_report(self.patient or {}, analysis, graph_path, Path(file_path))
+        except Exception as e:  # granica sučelja: svaka greška ide korisniku, a ne u konzolu
+            self._set_status(f"PDF nalaz nije moguće izvesti: {e}", error=True)
+            messagebox.showerror("Greška pri izvozu", f"PDF nalaz nije moguće izvesti:\n{e}")
+            return
+
+        self._set_status(f"PDF nalaz spremljen: {output}")
+        messagebox.showinfo("Nalaz izvezen", f"PDF nalaz spremljen je u:\n{output}")
 
     # prikaz
 
@@ -283,9 +397,10 @@ class ECGView(ctk.CTkFrame):
         self._update_slider()
         self._redraw()
 
-    def _redraw(self):
-        """Čisti osi i ponovno iscrtava trenutni prozor signala."""
-        colors = PLOT_COLORS["Dark" if ctk.get_appearance_mode() == "Dark" else "Light"]
+    def _redraw(self, mode=None):
+        """Čisti osi i ponovno iscrtava trenutni prozor signala (mode: "Light"/"Dark", zadano tema)."""
+        mode = mode or ctk.get_appearance_mode()
+        colors = PLOT_COLORS["Dark" if mode == "Dark" else "Light"]
         ax = self.ax
         ax.clear()
         self.fig.set_facecolor(colors["figure"])
@@ -314,17 +429,30 @@ class ECGView(ctk.CTkFrame):
             self.t[start:stop], signal[start:stop], color=colors["signal"], linewidth=0.8,
             label="Sirovi signal" if show_raw else "Filtrirani signal",
         )
-        peaks = self.r_peaks[(self.r_peaks >= start) & (self.r_peaks < stop)]
-        if peaks.size:
-            ax.plot(
-                self.t[peaks], signal[peaks], "o", color=colors["peaks"], markersize=5,
-                linestyle="none", label="R-vrhovi",
-            )
+        in_window = (self.r_peaks >= start) & (self.r_peaks < stop)
+        normal = self.r_peaks[in_window & ~self.arrhythmic]
+        arrhythmic = self.r_peaks[in_window & self.arrhythmic]
+        n_arrhythmic = int(self.arrhythmic.sum())
+        # obje se serije crtaju i kad su prazne kako bi legenda uvijek objašnjavala boje
+        ax.plot(
+            self.t[normal], signal[normal], "o", color=colors["peaks"], markersize=5,
+            linestyle="none", label=f"Normalni otkucaji – N ({self.r_peaks.size - n_arrhythmic})",
+        )
+        ax.plot(
+            self.t[arrhythmic], signal[arrhythmic], "o", color=colors["arrhythmia"], markersize=7,
+            markeredgecolor=colors["text"], markeredgewidth=0.6, linestyle="none",
+            label=f"Aritmični otkucaji – A ({n_arrhythmic})", zorder=3,
+        )
 
         ax.set_xlim(self.t[start], self.t[start] + window)
         ax.set_xlabel("Vrijeme [s]", color=colors["text"])
         ax.set_ylabel("Amplituda [mV]", color=colors["text"])
-        ax.set_title(f"Zapis {self.record_name}", color=colors["text"])
+        title = f"Zapis {self.record_name}"
+        if self.arrhythmia_ratio is not None:
+            title += f"  ·  aritmije {self.arrhythmia_ratio * 100:.2f} %"
+        if self.accuracy is not None:
+            title += f"  ·  točnost {self.accuracy * 100:.1f} %"
+        ax.set_title(title, color=colors["text"])
         ax.grid(True, color=colors["grid"], linewidth=0.6)
         legend = ax.legend(loc="upper right", facecolor=colors["axes"], edgecolor=colors["grid"])
         for text in legend.get_texts():
