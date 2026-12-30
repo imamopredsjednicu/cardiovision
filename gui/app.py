@@ -29,7 +29,14 @@ class CardioVisionApp(ctk.CTk):
 
         # svi se ekrani stvaraju jednom, a prikazuje se samo aktivni
         self.views = {
-            "dashboard": DashboardView(self, corner_radius=0, fg_color="transparent"),
+            "dashboard": DashboardView(
+                self,
+                navigate=self.show_view,
+                # lambda se izvršava tek pri prikazu, kad ecg_view već postoji
+                get_last_analysis=lambda: self.views["ecg_view"].last_analysis,
+                corner_radius=0,
+                fg_color="transparent",
+            ),
             "patients": PatientsView(self, corner_radius=0, fg_color="transparent"),
             "ecg_view": ECGView(self, corner_radius=0, fg_color="transparent"),
         }

@@ -106,3 +106,25 @@ def test_add_ecg_record_unknown_patient_raises():
     """Strani ključ ne dopušta zapis za nepostojećeg pacijenta."""
     with pytest.raises(sqlite3.IntegrityError):
         db_manager.add_ecg_record(9999, "data/100")
+
+def test_counts_and_latest_record_on_empty_db():
+    """Prazna baza vraća nule i None umjesto greške."""
+    assert db_manager.count_patients() == 0
+    assert db_manager.count_ecg_records() == 0
+    assert db_manager.get_latest_ecg_record() is None
+
+
+def test_counts_and_latest_record():
+    """Brojači prate unose, a zadnji zapis sadrži ime pacijenta."""
+    first = db_manager.add_patient("Ivan", "Horvat", "1985-05-12", "M")
+    second = db_manager.add_patient("Ana", "Babić", "1992-03-04", "Ž")
+    db_manager.add_ecg_record(first, "data/100")
+    latest_id = db_manager.add_ecg_record(second, "data/101")
+
+    latest = db_manager.get_latest_ecg_record()
+
+    assert db_manager.count_patients() == 2
+    assert db_manager.count_ecg_records() == 2
+    assert latest["id"] == latest_id
+    assert latest["first_name"] == "Ana"
+    assert latest["last_name"] == "Babić"

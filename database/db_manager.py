@@ -73,6 +73,31 @@ def get_patient_records(patient_id):
         )
         return cursor.fetchall()
 
+def count_patients():
+    """Vraća ukupan broj pacijenata u bazi."""
+    with get_connection() as conn:
+        return conn.execute("SELECT COUNT(*) FROM patients").fetchone()[0]
+
+def count_ecg_records():
+    """Vraća ukupan broj EKG zapisa u bazi."""
+    with get_connection() as conn:
+        return conn.execute("SELECT COUNT(*) FROM ecg_records").fetchone()[0]
+
+def get_latest_ecg_record():
+    """Vraća zadnje uneseni EKG zapis s imenom pacijenta ili None ako zapisa nema."""
+    with get_connection() as conn:
+        cursor = conn.execute(
+            """
+            SELECT r.id, r.file_path, r.recording_date, r.bpm, r.status,
+                   p.first_name, p.last_name
+            FROM ecg_records AS r
+            JOIN patients AS p ON p.id = r.patient_id
+            ORDER BY r.recording_date DESC, r.id DESC
+            LIMIT 1
+            """
+        )
+        return cursor.fetchone()
+
 if __name__ == "__main__":
     init_db()
     print(f"Baza inicijalizirana: {DB_PATH}")

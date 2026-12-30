@@ -2,6 +2,7 @@
 
 import sqlite3
 import tempfile
+from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox
 
@@ -27,6 +28,9 @@ MIN_ANALYSIS_SECONDS = 2.0
 
 NO_RECORDS = "Nema povezanih zapisa"
 PICK_RECORD = "Odaberite zapis pacijenta…"
+NO_ARRHYTHMIAS = "Nema aritmija"
+# dulji popis bi usporio padajući izbornik, ostale aritmije dostupne su gumbima
+MAX_LISTED_ARRHYTHMIAS = 200
 
 # boje odgovaraju CTkFrame temi (gray86 / gray17)
 PLOT_COLORS = {
@@ -69,6 +73,12 @@ class ECGView(ctk.CTkFrame):
         self.patient = None
         self.start_s = 0.0
         self.db_records = {}
+        self.arrhythmia_times = np.array([])
+        # indeks zadnje prikazane aritmije, -1 znači "prije prve"
+        self.arrhythmia_cursor = -1
+        self.arrhythmia_choices = {}
+        # sažetak zadnje uspješne analize za nadzornu ploču
+        self.last_analysis = None
 
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(3, weight=1)
@@ -79,6 +89,7 @@ class ECGView(ctk.CTkFrame):
         self._build_controls()
         self._build_stats()
         self._build_plot()
+        self._build_arrhythmia_nav()
         self._build_footer()
         self.refresh_records()
         self._redraw()
@@ -162,10 +173,34 @@ class ECGView(ctk.CTkFrame):
         self.canvas = FigureCanvasTkAgg(self.fig, master=plot_frame)
         self.canvas.get_tk_widget().grid(row=0, column=0, padx=8, pady=8, sticky="nsew")
 
+    def _build_arrhythmia_nav(self):
+        """Gumbi i popis za skok na detektirane aritmije te sažetak trenutnog prozora."""
+        nav = ctk.CTkFrame(self, fg_color="transparent")
+        nav.grid(row=4, column=0, padx=20, pady=(0, 5), sticky="ew")
+        nav.grid_columnconfigure(3, weight=1)
+
+        self.prev_button = ctk.CTkButton(
+            nav, text="◀ Prethodna", width=110, state="disabled", command=self.previous_arrhythmia
+        )
+        self.prev_button.grid(row=0, column=0, padx=(0, 5), sticky="w")
+        self.next_button = ctk.CTkButton(
+            nav, text="Sljedeća aritmija ▶", width=150, state="disabled", command=self.next_arrhythmia
+        )
+        self.next_button.grid(row=0, column=1, padx=5, sticky="w")
+        self.arrhythmia_menu = ctk.CTkOptionMenu(
+            nav, values=[NO_ARRHYTHMIAS], width=190, state="disabled", dynamic_resizing=False,
+            command=self._on_arrhythmia_selected,
+        )
+        self.arrhythmia_menu.set(NO_ARRHYTHMIAS)
+        self.arrhythmia_menu.grid(row=0, column=2, padx=5, sticky="w")
+
+        self.window_label = ctk.CTkLabel(nav, text="", anchor="w")
+        self.window_label.grid(row=0, column=3, padx=(10, 0), sticky="ew")
+
     def _build_footer(self):
         """Klizač za pomicanje prozora, statusna poruka i izvoz PDF nalaza."""
         footer = ctk.CTkFrame(self, fg_color="transparent")
-        footer.grid(row=4, column=0, padx=20, pady=(0, 15), sticky="ew")
+        footer.grid(row=5, column=0, padx=20, pady=(0, 15), sticky="ew")
         footer.grid_columnconfigure(1, weight=1)
 
         self.position_label = ctk.CTkLabel(footer, text="Početak: 0.0 s", width=120, anchor="w")
@@ -269,12 +304,25 @@ class ECGView(ctk.CTkFrame):
         self.accuracy, accuracy_note = self._estimate_accuracy(path)
         self.patient = patient
         self.start_s = 0.0
+        self.arrhythmia_times = np.sort(self.t[self.r_peaks[self.arrhythmic]])
+        self.arrhythmia_cursor = -1
+        self.last_analysis = {
+            "record_name": self.record_name,
+            "patient_name": f"{patient['first_name']} {patient['last_name']}" if patient else None,
+            "bpm": bpm,
+            "total_beats": int(self.r_peaks.size),
+            "arrhythmic_beats": int(self.arrhythmic.sum()),
+            "arrhythmia_ratio": self.arrhythmia_ratio,
+            "accuracy": self.accuracy,
+            "analyzed_at": datetime.now(),
+        }
 
         duration = len(raw) / fs
         self.bpm_label.configure(text="—" if bpm is None else f"{bpm:.1f} BPM")
         self.peaks_label.configure(text=str(self.r_peaks.size))
         self.record_label.configure(text=f"{self.record_name}  ·  {fs:g} Hz  ·  {duration:.1f} s")
         self._update_classification_cards(accuracy_note)
+        self._update_arrhythmia_nav()
         self.export_button.configure(state="normal")
 
         if duration < MIN_ANALYSIS_SECONDS:
@@ -318,6 +366,86 @@ class ECGView(ctk.CTkFrame):
         self.beats_label.configure(text=f"{n_normal} N  /  {n_arrhythmic} A")
         self.accuracy_label.configure(text="—" if self.accuracy is None else f"{self.accuracy * 100:.1f} %")
         self.accuracy_note.configure(text=accuracy_note)
+
+    # navigacija po aritmijama
+
+    def _update_arrhythmia_nav(self):
+        """Puni popis vremena aritmija i (de)aktivira gumbe za skok."""
+        times = self.arrhythmia_times
+        state = "normal" if times.size else "disabled"
+        self.prev_button.configure(state=state)
+        self.next_button.configure(state=state)
+
+        listed = times[:MAX_LISTED_ARRHYTHMIAS]
+        self.arrhythmia_choices = {f"{i + 1}. {t:.2f} s": i for i, t in enumerate(listed)}
+        if self.arrhythmia_choices:
+            self.arrhythmia_menu.configure(values=list(self.arrhythmia_choices), state="normal")
+        else:
+            self.arrhythmia_menu.configure(values=[NO_ARRHYTHMIAS], state="disabled")
+        self._sync_arrhythmia_menu()
+
+    def _sync_arrhythmia_menu(self, show_selected=True):
+        """Prikazuje odabranu aritmiju u popisu ili sažetak popisa."""
+        n = self.arrhythmia_times.size
+        if n == 0:
+            self.arrhythmia_menu.set(NO_ARRHYTHMIAS)
+        elif show_selected and 0 <= self.arrhythmia_cursor < len(self.arrhythmia_choices):
+            self.arrhythmia_menu.set(list(self.arrhythmia_choices)[self.arrhythmia_cursor])
+        elif n > MAX_LISTED_ARRHYTHMIAS:
+            self.arrhythmia_menu.set(f"Aritmije (prvih {MAX_LISTED_ARRHYTHMIAS} od {n})")
+        else:
+            self.arrhythmia_menu.set(f"Aritmije ({n})…")
+
+    def _on_arrhythmia_selected(self, label):
+        index = self.arrhythmia_choices.get(label)
+        if index is not None:
+            self._jump_to_arrhythmia(index)
+
+    def next_arrhythmia(self):
+        n = self.arrhythmia_times.size
+        if n:
+            index = self.arrhythmia_cursor + 1
+            self._jump_to_arrhythmia(index % n, wrapped=index >= n)
+
+    def previous_arrhythmia(self):
+        n = self.arrhythmia_times.size
+        if n:
+            index = self.arrhythmia_cursor - 1
+            self._jump_to_arrhythmia(index % n, wrapped=index < 0)
+
+    def _jump_to_arrhythmia(self, index, wrapped=False):
+        """Centrira prozor prikaza na aritmiju s danim indeksom."""
+        self.arrhythmia_cursor = index
+        center = float(self.arrhythmia_times[index])
+        self.start_s = min(max(0.0, center - self._window_seconds() / 2), self._max_start())
+        self._update_slider()
+        self._redraw()
+        self._sync_arrhythmia_menu()
+        note = ""
+        if wrapped:
+            note = "  (ponovno od početka zapisa)" if index == 0 else "  (ponovno od kraja zapisa)"
+        self._set_status(f"Aritmija {index + 1} od {self.arrhythmia_times.size} na {center:.2f} s.{note}")
+
+    def _update_window_label(self, start, stop):
+        """Ispisuje broj N/A otkucaja u prikazanom prozoru i u cijelom zapisu."""
+        if self.t is None:
+            self.window_label.configure(text="")
+            return
+        in_window = (self.r_peaks >= start) & (self.r_peaks < stop)
+        window_a = int((in_window & self.arrhythmic).sum())
+        window_n = int(in_window.sum()) - window_a
+        total_a = int(self.arrhythmic.sum())
+        total_n = self.r_peaks.size - total_a
+        span = f"{start / self.fs:.1f}–{stop / self.fs:.1f} s"
+        totals = f"ukupno {total_n} N / {total_a} A"
+
+        if total_a == 0:
+            text, color = f"U zapisu nisu detektirane aritmije  ·  {totals}", ("gray10", "gray90")
+        elif window_a == 0:
+            text, color = f"U prozoru {span} nema aritmija ({window_n} N)  ·  {totals}", ("gray30", "gray70")
+        else:
+            text, color = f"U prozoru {span}: {window_n} N / {window_a} A  ·  {totals}", ("#B3261E", "#F2766B")
+        self.window_label.configure(text=text, text_color=color)
 
     # izvoz
 
@@ -390,6 +518,9 @@ class ECGView(ctk.CTkFrame):
 
     def _on_slider(self, value):
         self.start_s = float(value)
+        # "sljedeća" nakon ručnog pomaka kreće od prve aritmije u prozoru ili iza njega
+        self.arrhythmia_cursor = int(np.searchsorted(self.arrhythmia_times, self.start_s)) - 1
+        self._sync_arrhythmia_menu(show_selected=False)
         self.position_label.configure(text=f"Početak: {self.start_s:.1f} s")
         self._redraw()
 
@@ -416,6 +547,7 @@ class ECGView(ctk.CTkFrame):
                 0.5, 0.5, "Odaberite EKG datoteku ili zapis pacijenta",
                 ha="center", va="center", transform=ax.transAxes, color=colors["text"], fontsize=12,
             )
+            self._update_window_label(0, 0)
             self.canvas.draw_idle()
             return
 
@@ -427,22 +559,29 @@ class ECGView(ctk.CTkFrame):
 
         ax.plot(
             self.t[start:stop], signal[start:stop], color=colors["signal"], linewidth=0.8,
-            label="Sirovi signal" if show_raw else "Filtrirani signal",
+            label="Sirovi signal" if show_raw else "Filtrirani signal", zorder=2,
         )
         in_window = (self.r_peaks >= start) & (self.r_peaks < stop)
         normal = self.r_peaks[in_window & ~self.arrhythmic]
         arrhythmic = self.r_peaks[in_window & self.arrhythmic]
         n_arrhythmic = int(self.arrhythmic.sum())
+        if arrhythmic.size:
+            # blaga okomita traka ističe aritmiju i kad je vrh prekriven signalom
+            ax.vlines(
+                self.t[arrhythmic], 0, 1, transform=ax.get_xaxis_transform(), colors=colors["arrhythmia"],
+                alpha=0.18, linewidth=6, zorder=1,
+            )
         # obje se serije crtaju i kad su prazne kako bi legenda uvijek objašnjavala boje
         ax.plot(
             self.t[normal], signal[normal], "o", color=colors["peaks"], markersize=5,
-            linestyle="none", label=f"Normalni otkucaji – N ({self.r_peaks.size - n_arrhythmic})",
+            linestyle="none", label=f"Normalni otkucaji – N ({self.r_peaks.size - n_arrhythmic})", zorder=3,
         )
         ax.plot(
             self.t[arrhythmic], signal[arrhythmic], "o", color=colors["arrhythmia"], markersize=7,
             markeredgecolor=colors["text"], markeredgewidth=0.6, linestyle="none",
-            label=f"Aritmični otkucaji – A ({n_arrhythmic})", zorder=3,
+            label=f"Aritmični otkucaji – A ({n_arrhythmic})", zorder=5,
         )
+        self._update_window_label(start, stop)
 
         ax.set_xlim(self.t[start], self.t[start] + window)
         ax.set_xlabel("Vrijeme [s]", color=colors["text"])
@@ -455,6 +594,7 @@ class ECGView(ctk.CTkFrame):
         ax.set_title(title, color=colors["text"])
         ax.grid(True, color=colors["grid"], linewidth=0.6)
         legend = ax.legend(loc="upper right", facecolor=colors["axes"], edgecolor=colors["grid"])
+        legend.set_zorder(10)
         for text in legend.get_texts():
             text.set_color(colors["text"])
         self.canvas.draw_idle()
